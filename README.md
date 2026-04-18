@@ -14,13 +14,21 @@ Basado en el ejemplo [mesh_local_control](https://github.com/espressif/esp-mesh-
 git clone --recursive https://github.com/TU_USUARIO/mi_proyecto_mesh.git
 cd mi_proyecto_mesh
 
-# O si ya clonaste sin --recursive:
-git submodule update --init --recursive
+# 2. Cambiar a la rama de trabajo
+git checkout fix/esp-mesh-lite-compat
 
-# 2. Crear symlinks de componentes
+# 3. Actualizar submódulos
+git submodule update --init --recursive
+cd esp-mesh-lite
+
+# 4. Cambiar la rama del submódulo
+git checkout fix/esp-mesh-lite-compat
+cd ..
+
+# 5. Crear symlinks de componentes
 ./setup_components.sh
 
-# 3. Configurar y compilar
+# 6. Configurar y compilar
 idf.py set-target esp32
 idf.py menuconfig
 idf.py build
