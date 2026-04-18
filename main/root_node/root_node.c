@@ -158,7 +158,7 @@ static void status_timer_callback(TimerHandle_t timer)
     wifi_sta_list_t sta_list = {0};
 
     esp_wifi_sta_get_ap_info(&ap_info);
-    esp_wifi_get_mac(ESP_IF_WIFI_STA, sta_mac);
+    esp_wifi_get_mac(ESP_MAC_WIFI_STA, sta_mac);
     esp_wifi_ap_get_sta_list(&sta_list);
     esp_wifi_get_channel(&primary, &second);
 
