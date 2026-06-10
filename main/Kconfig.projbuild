@@ -50,6 +50,45 @@ config MESH_LEAF
 
 endchoice
 
+menu "Root Node Configuration"
+    depends on MESH_ROOT
+
+config ROOT_CAMERA_ENABLE
+    bool "Enable Camera & PIR functionality on Root Node"
+    default n
+    help
+        If enabled, the root node will also initialize the camera, SD card, 
+        and PIR sensor (on the configured GPIO) to capture and upload photos 
+        on motion detection, just like a relay node.
+        Disable this for debugging/serial monitoring if there are pin conflicts.
+
+config ROOT_PIR_GPIO
+    int "PIR Sensor GPIO pin"
+    depends on ROOT_CAMERA_ENABLE
+    default 12
+    range 0 39
+    help
+        GPIO pin connected to the PIR motion sensor on the root node.
+
+config ROOT_AWAKE_TIME_MS
+    int "Time to stay active after motion (ms)"
+    depends on ROOT_CAMERA_ENABLE
+    default 60000
+    range 10000 600000
+    help
+        How long the root node stays active after detecting motion.
+        Default: 60000 (60 seconds)
+
+config ROOT_STATUS_INTERVAL_MS
+    int "Status log interval (ms)"
+    default 10000
+    range 5000 300000
+    help
+        How often to print status information on the root node.
+        Default: 10000 (10 seconds)
+
+endmenu
+
 menu "Relay Node Configuration"
     depends on MESH_RELAY
 

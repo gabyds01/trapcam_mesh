@@ -1,5 +1,5 @@
 # Determine source files based on node type
-set(COMMON_SRCS "main.c")
+set(COMMON_SRCS "main.c" "http_upload.c")
 
 # Root node sources
 set(ROOT_SRCS "root_node/root_node.c")

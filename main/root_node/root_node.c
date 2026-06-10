@@ -20,6 +20,37 @@
 #include "esp_mesh_lite.h"
 #include "cJSON.h"
 
+#ifdef CONFIG_ROOT_CAMERA_ENABLE
+#define ROOT_CAMERA_ENABLE CONFIG_ROOT_CAMERA_ENABLE
+#else
+#define ROOT_CAMERA_ENABLE 0
+#endif
+
+#ifdef CONFIG_ROOT_PIR_GPIO
+#define ROOT_PIR_GPIO CONFIG_ROOT_PIR_GPIO
+#else
+#define ROOT_PIR_GPIO 12
+#endif
+
+#ifdef CONFIG_ROOT_AWAKE_TIME_MS
+#define ROOT_AWAKE_TIME_MS CONFIG_ROOT_AWAKE_TIME_MS
+#else
+#define ROOT_AWAKE_TIME_MS 60000
+#endif
+
+#ifdef CONFIG_ROOT_STATUS_INTERVAL_MS
+#define ROOT_STATUS_INTERVAL_MS CONFIG_ROOT_STATUS_INTERVAL_MS
+#else
+#define ROOT_STATUS_INTERVAL_MS 10000
+#endif
+
+#if ROOT_CAMERA_ENABLE
+#include "leaf_node/camera_driver.h"
+#include "leaf_node/sd_storage.h"
+#include "driver/gpio.h"
+#include "http_upload.h"
+#endif
+
 static const char *TAG = "root_node";
 
 // Handler para mensajes JSON recibidos desde leaf
@@ -49,6 +80,53 @@ static cJSON* root_mesh_msg_handler(cJSON *payload, uint32_t seq)
 
 static bool s_initialized = false;
 static TimerHandle_t s_status_timer = NULL;
+
+#if ROOT_CAMERA_ENABLE
+static bool s_camera_ready = false;
+static uint32_t s_motion_count = 0;
+static SemaphoreHandle_t s_pir_semaphore = NULL;
+
+static void IRAM_ATTR pir_isr_handler(void *arg) {
+    BaseType_t xHigherPriorityTaskWoken = pdFALSE;
+    xSemaphoreGiveFromISR(s_pir_semaphore, &xHigherPriorityTaskWoken);
+    portYIELD_FROM_ISR(xHigherPriorityTaskWoken);
+}
+
+static void root_main_task(void *arg) {
+    ESP_LOGI(TAG, "Root main camera/PIR task started");
+    while (1) {
+        if (xSemaphoreTake(s_pir_semaphore, pdMS_TO_TICKS(ROOT_AWAKE_TIME_MS)) == pdTRUE) {
+            s_motion_count++;
+            ESP_LOGI(TAG, "========================================");
+            ESP_LOGI(TAG, "  ROOT PIR MOTION DETECTED! (#%" PRIu32 ")", s_motion_count);
+            ESP_LOGI(TAG, "========================================");
+
+            if (s_camera_ready) {
+                camera_fb_t *fb = camera_capture_photo_with_warmup();
+                if (fb) {
+                    ESP_LOGI(TAG, "Root captured photo: %zu bytes", fb->len);
+                    if (sd_storage_is_available()) {
+                        char filename[64];
+                        if (sd_storage_save_photo(fb->buf, fb->len, filename, sizeof(filename)) == ESP_OK) {
+                            ESP_LOGI(TAG, "Root photo saved to SD: %s", filename);
+                        }
+                    }
+                    if (http_upload_photo(fb->buf, fb->len, "root", s_motion_count)) {
+                        ESP_LOGI(TAG, "Root photo uploaded successfully!");
+                    } else {
+                        ESP_LOGE(TAG, "Root photo upload failed!");
+                    }
+                    camera_return_frame_buffer(fb);
+                } else {
+                    ESP_LOGE(TAG, "Root photo capture failed");
+                }
+            }
+            vTaskDelay(pdMS_TO_TICKS(2000));
+            xSemaphoreTake(s_pir_semaphore, 0); // Clear debounce
+        }
+    }
+}
+#endif
 
 /* Forward declarations */
 static void status_timer_callback(TimerHandle_t timer);
@@ -90,7 +168,7 @@ esp_err_t root_node_init(void)
     /* Create status timer to periodically print mesh info */
     s_status_timer = xTimerCreate(
         "root_status",
-        pdMS_TO_TICKS(10000),  /* Every 10 seconds */
+        pdMS_TO_TICKS(ROOT_STATUS_INTERVAL_MS),
         pdTRUE,                /* Auto-reload */
         NULL,
         status_timer_callback
@@ -100,6 +178,30 @@ esp_err_t root_node_init(void)
         ESP_LOGE(TAG, "Failed to create status timer");
         return ESP_ERR_NO_MEM;
     }
+
+#if ROOT_CAMERA_ENABLE
+    s_pir_semaphore = xSemaphoreCreateBinary();
+    if (s_pir_semaphore == NULL) {
+        ESP_LOGE(TAG, "Failed to create PIR semaphore");
+        return ESP_ERR_NO_MEM;
+    }
+
+    /* Initialize SD storage (optional) */
+    esp_err_t sd_ret = sd_storage_init();
+    if (sd_ret != ESP_OK) {
+        ESP_LOGW(TAG, "SD card not available on Root Node");
+    }
+
+    /* Initialize Camera */
+    if (camera_is_supported()) {
+        if (camera_init() == ESP_OK) {
+            s_camera_ready = true;
+            ESP_LOGI(TAG, "Camera initialized successfully on Root Node");
+        } else {
+            ESP_LOGE(TAG, "Camera init failed on Root Node");
+        }
+    }
+#endif
 
     s_initialized = true;
     ESP_LOGI(TAG, "Root node initialized successfully");
@@ -119,15 +221,24 @@ void root_node_start(void)
     /* Start the status timer */
     xTimerStart(s_status_timer, 0);
 
+#if ROOT_CAMERA_ENABLE
+    /* Setup PIR GPIO interrupt */
+    gpio_config_t io_conf = {
+        .pin_bit_mask = (1ULL << ROOT_PIR_GPIO),
+        .mode = GPIO_MODE_INPUT,
+        .pull_down_en = GPIO_PULLDOWN_ENABLE,
+        .pull_up_en = GPIO_PULLUP_DISABLE,
+        .intr_type = GPIO_INTR_POSEDGE,
+    };
+    gpio_config(&io_conf);
+    gpio_isr_handler_add(ROOT_PIR_GPIO, pir_isr_handler, NULL);
+
+    /* Create main camera task */
+    xTaskCreate(root_main_task, "root_main_cam", 8192, NULL, 5, NULL);
+#endif
+
     ESP_LOGI(TAG, "Root node running. Mesh network active.");
     ESP_LOGI(TAG, "Waiting for leaf nodes to connect...");
-
-    /*
-     * The root node runs indefinitely, handling:
-     * - Mesh network management (automatic via mesh_lite)
-     * - Data reception from leaf nodes (TODO: implement handlers)
-     * - Cloud/server communication (TODO: implement)
-     */
 }
 
 uint32_t root_node_get_child_count(void)
@@ -172,6 +283,11 @@ static void status_timer_callback(TimerHandle_t timer)
     
 #if CONFIG_MESH_LITE_NODE_INFO_REPORT
     ESP_LOGI(TAG, "Total mesh nodes: %"PRIu32, esp_mesh_lite_get_mesh_node_number());
+#endif
+
+#if ROOT_CAMERA_ENABLE
+    ESP_LOGI(TAG, "Motion events: %" PRIu32 " | Camera: %s", s_motion_count,
+             s_camera_ready ? "OK" : "FAILED");
 #endif
 
     ESP_LOGI(TAG, "Free heap: %"PRIu32" bytes", esp_get_free_heap_size());
