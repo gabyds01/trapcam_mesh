@@ -40,7 +40,7 @@ static const char *TAG = "leaf_node";
 
 #define HTTPS_SERVER_URL "https://proyecto.lab.fabcontigiani.uno/upload/"
 #define LOCAL_HTTP_SERVER_IP                                                   \
-  "192.168.1.2" /* Change this to your local server IP */
+  "192.168.1.34" /* Change this to your local server IP */
 #define LOCAL_HTTP_SERVER_PORT                                                 \
   "8000" /* Change this to your local server port */
 #define LOCAL_HTTP_SERVER_URL                                                  \
