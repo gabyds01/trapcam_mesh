@@ -314,8 +314,7 @@ static void setup_pir_gpio_interrupt(void) {
   };
   gpio_config(&io_conf);
 
-  /* Install ISR service and add handler */
-  gpio_install_isr_service(0);
+  /* Add ISR handler (service is installed globally in main.c) */
   gpio_isr_handler_add(RELAY_PIR_GPIO, pir_isr_handler, NULL);
 
   ESP_LOGI(TAG, "PIR GPIO interrupt ready on GPIO%d", RELAY_PIR_GPIO);

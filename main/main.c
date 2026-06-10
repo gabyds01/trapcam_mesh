@@ -13,6 +13,7 @@
 
 #include "esp_wifi.h"
 #include "nvs_flash.h"
+#include "driver/gpio.h"
 
 #include "esp_bridge.h"
 #include "esp_mesh_lite.h"
@@ -95,6 +96,84 @@ void app_wifi_set_softap_info(void) {
   esp_mesh_lite_set_softap_info(softap_ssid, softap_psw);
 }
 
+static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, void *data) {
+  switch (id) {
+    case WIFI_EVENT_STA_CONNECTED:
+      ESP_LOGI(TAG, "WIFI_EVENT: Connected to parent node");
+      break;
+    case WIFI_EVENT_STA_DISCONNECTED:
+      ESP_LOGW(TAG, "WIFI_EVENT: Disconnected from parent node");
+      break;
+    case WIFI_EVENT_AP_STACONNECTED: {
+      wifi_event_ap_staconnected_t *event = (wifi_event_ap_staconnected_t *)data;
+      ESP_LOGI(TAG, "WIFI_EVENT: Child node joined SoftAP: " MACSTR " (aid: %d)",
+               MAC2STR(event->mac), event->aid);
+      break;
+    }
+    case WIFI_EVENT_AP_STADISCONNECTED: {
+      wifi_event_ap_stadisconnected_t *event = (wifi_event_ap_stadisconnected_t *)data;
+      ESP_LOGI(TAG, "WIFI_EVENT: Child node left SoftAP: " MACSTR " (aid: %d)",
+               MAC2STR(event->mac), event->aid);
+      break;
+    }
+    default:
+      break;
+  }
+}
+
+static void ip_event_handler(void *arg, esp_event_base_t base, int32_t id, void *data) {
+  switch (id) {
+    case IP_EVENT_STA_GOT_IP: {
+      ip_event_got_ip_t *event = (ip_event_got_ip_t *)data;
+      ESP_LOGI(TAG, "IP_EVENT: Got IP: " IPSTR, IP2STR(&event->ip_info.ip));
+      break;
+    }
+    case IP_EVENT_STA_LOST_IP:
+      ESP_LOGW(TAG, "IP_EVENT: Lost IP address");
+      break;
+    case IP_EVENT_AP_STAIPASSIGNED:
+      ESP_LOGI(TAG, "IP_EVENT: Assigned IP to a child node");
+      break;
+    default:
+      break;
+  }
+}
+
+static void mesh_lite_event_handler(void *arg, esp_event_base_t base, int32_t id, void *data) {
+  switch (id) {
+    case ESP_MESH_LITE_EVENT_CORE_STARTED:
+      ESP_LOGI(TAG, "MESH_LITE_EVENT: Mesh Lite core started");
+      break;
+    case ESP_MESH_LITE_EVENT_CORE_ROUTER_INFO_CHANGED:
+      ESP_LOGI(TAG, "MESH_LITE_EVENT: Router info changed (new parent/network topology)");
+      break;
+    case ESP_MESH_LITE_EVENT_CORE_INHERITED_NET_SEGMENT_CHANGED:
+      ESP_LOGI(TAG, "MESH_LITE_EVENT: Inherited network segment changed");
+      break;
+#if CONFIG_MESH_LITE_NODE_INFO_REPORT
+    case ESP_MESH_LITE_EVENT_NODE_JOIN: {
+      esp_mesh_lite_node_info_t *node = (esp_mesh_lite_node_info_t *)data;
+      ESP_LOGI(TAG, "MESH_LITE_EVENT: Node Joined Mesh - Level: %d, MAC: " MACSTR ", IP: " IPSTR,
+               node->level, MAC2STR(node->mac_addr), IP2STR((esp_ip4_addr_t *)&node->ip_addr));
+      break;
+    }
+    case ESP_MESH_LITE_EVENT_NODE_LEAVE: {
+      esp_mesh_lite_node_info_t *node = (esp_mesh_lite_node_info_t *)data;
+      ESP_LOGI(TAG, "MESH_LITE_EVENT: Node Left Mesh - MAC: " MACSTR, MAC2STR(node->mac_addr));
+      break;
+    }
+    case ESP_MESH_LITE_EVENT_NODE_CHANGE: {
+      esp_mesh_lite_node_info_t *node = (esp_mesh_lite_node_info_t *)data;
+      ESP_LOGI(TAG, "MESH_LITE_EVENT: Node Changed - Level: %d, MAC: " MACSTR ", IP: " IPSTR,
+               node->level, MAC2STR(node->mac_addr), IP2STR((esp_ip4_addr_t *)&node->ip_addr));
+      break;
+    }
+#endif
+    default:
+      break;
+  }
+}
+
 void app_main(void) {
   /**
    * @brief Set the log level for serial port printing.
@@ -106,12 +185,39 @@ void app_main(void) {
   ESP_ERROR_CHECK(esp_netif_init());
   ESP_ERROR_CHECK(esp_event_loop_create_default());
 
+  /* Initialize the GPIO ISR service globally */
+  esp_err_t err = gpio_install_isr_service(0);
+  if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
+    ESP_LOGE(TAG, "Failed to initialize GPIO ISR service: %s", esp_err_to_name(err));
+  }
+
+  ESP_ERROR_CHECK(esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID, &wifi_event_handler, NULL, NULL));
+  ESP_ERROR_CHECK(esp_event_handler_instance_register(IP_EVENT, ESP_EVENT_ANY_ID, &ip_event_handler, NULL, NULL));
+  ESP_ERROR_CHECK(esp_event_handler_instance_register(ESP_MESH_LITE_EVENT, ESP_EVENT_ANY_ID, &mesh_lite_event_handler, NULL, NULL));
+
   esp_bridge_create_all_netif();
 
   wifi_init();
 
   esp_mesh_lite_config_t mesh_lite_config = ESP_MESH_LITE_DEFAULT_INIT();
   esp_mesh_lite_init(&mesh_lite_config);
+
+  // Configure RSSI threshold list for selecting parent nodes
+  static const esp_mesh_lite_rssi_threshold_list_t rssi_level[] = {
+      {-35, 0, 20},
+      {-55, -35, 15},
+      {-75, -55, 10},
+      {-120, -75, 5},
+  };
+  esp_mesh_lite_set_rssi_threshold((esp_mesh_lite_rssi_threshold_list_t *)rssi_level, sizeof(rssi_level) / sizeof(esp_mesh_lite_rssi_threshold_list_t), -85);
+
+  // Configure fusion parameters
+  esp_mesh_lite_fusion_config_t fusion_config = {
+      .fusion_rssi_threshold = -85,
+      .fusion_start_time_sec = 60,
+      .fusion_frequency_sec = 120,
+  };
+  esp_mesh_lite_set_fusion_config(&fusion_config);
 
   // Configure node role based on Kconfig
 #if defined(CONFIG_MESH_ROOT)

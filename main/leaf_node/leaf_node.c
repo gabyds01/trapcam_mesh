@@ -89,10 +89,25 @@ static RTC_DATA_ATTR uint32_t s_motion_events = 0;
 
 static bool s_initialized = false;
 static bool s_camera_ready = false;
+static bool s_pir_isr_installed = false;
 
 /* PIR GPIO interrupt */
 static volatile bool s_pir_detected = false;
 static SemaphoreHandle_t s_pir_semaphore = NULL;
+
+/* Network ready synchronization */
+static SemaphoreHandle_t s_net_ready_sem = NULL;
+static esp_event_handler_instance_t s_ip_event_handler_instance = NULL;
+
+static void leaf_ip_event_handler(void *arg, esp_event_base_t base, int32_t id, void *data) {
+  if (id == IP_EVENT_STA_GOT_IP) {
+    ip_event_got_ip_t *event = (ip_event_got_ip_t *)data;
+    ESP_LOGI(TAG, "Got IP address event: " IPSTR, IP2STR(&event->ip_info.ip));
+    if (s_net_ready_sem) {
+      xSemaphoreGive(s_net_ready_sem);
+    }
+  }
+}
 
 /* Forward declarations */
 static bool wait_for_network_ready(int max_wait_sec);
@@ -148,6 +163,21 @@ esp_err_t leaf_node_init(void) {
   if (s_pir_semaphore == NULL) {
     ESP_LOGE(TAG, "Failed to create PIR semaphore");
     return ESP_ERR_NO_MEM;
+  }
+
+  /* Create semaphore for Network Ready notification */
+  s_net_ready_sem = xSemaphoreCreateBinary();
+  if (s_net_ready_sem == NULL) {
+    ESP_LOGE(TAG, "Failed to create net ready semaphore");
+    return ESP_ERR_NO_MEM;
+  }
+
+  /* Register local IP event handler to unblock wait_for_network_ready */
+  ret = esp_event_handler_instance_register(
+      IP_EVENT, IP_EVENT_STA_GOT_IP, &leaf_ip_event_handler, NULL, &s_ip_event_handler_instance);
+  if (ret != ESP_OK) {
+    ESP_LOGE(TAG, "Failed to register IP event handler: %s", esp_err_to_name(ret));
+    return ret;
   }
 
   s_initialized = true;
@@ -233,8 +263,17 @@ void leaf_node_request_sleep(void) {
   /* Safely unmount SD card before sleep to prevent FAT corruption */
   sd_storage_deinit();
 
-  /* Remove GPIO interrupt before switching to RTC mode */
-  gpio_isr_handler_remove(PIR_GPIO_NUM);
+  /* Unregister local IP event handler if registered */
+  if (s_ip_event_handler_instance) {
+    esp_event_handler_instance_unregister(IP_EVENT, IP_EVENT_STA_GOT_IP, s_ip_event_handler_instance);
+    s_ip_event_handler_instance = NULL;
+  }
+
+  /* Remove GPIO interrupt before switching to RTC mode if it was installed */
+  if (s_pir_isr_installed) {
+    gpio_isr_handler_remove(PIR_GPIO_NUM);
+    s_pir_isr_installed = false;
+  }
   gpio_reset_pin(PIR_GPIO_NUM);
 
   /* Add small delay to allow logs to flush */
@@ -249,66 +288,38 @@ uint32_t leaf_node_get_motion_count(void) { return s_motion_events; }
 /* === Private Functions === */
 
 /**
- * Wait for mesh connection and IP address
+ * Wait for mesh connection and IP address using semaphore/event
  * Returns true if connected, false if timeout
  */
 static bool wait_for_network_ready(int max_wait_sec) {
-  int waited_sec = 0;
-  int level = 0;
+  ESP_LOGI(TAG, "Waiting for network (IP address) via event/semaphore...");
 
-  /* Wait for mesh connection */
-  ESP_LOGI(TAG, "  Waiting for mesh level > 0...");
-  while (waited_sec < max_wait_sec) {
-    level = esp_mesh_lite_get_level();
-    if (level > 0) {
-      ESP_LOGI(TAG, "  Mesh connected at level %d after %d seconds", level,
-               waited_sec);
-      break;
-    }
-    if (waited_sec % 5 == 0) {
-      ESP_LOGI(TAG, "  Waiting for mesh... (%d/%d sec)", waited_sec,
-               max_wait_sec);
-    }
-    vTaskDelay(pdMS_TO_TICKS(1000));
-    waited_sec++;
-  }
-
-  if (level <= 0) {
-    ESP_LOGE(TAG, "  Mesh connection timeout after %d seconds", max_wait_sec);
-    return false;
-  }
-
-  /* Wait for IP address */
-  ESP_LOGI(TAG, "  Waiting for IP address...");
+  /* First check if we already have an IP address assigned (e.g. if event fired early) */
   esp_netif_ip_info_t ip_info = {0};
   esp_netif_t *sta_netif = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+  if (sta_netif && esp_netif_get_ip_info(sta_netif, &ip_info) == ESP_OK) {
+    if (ip_info.ip.addr != 0) {
+      ESP_LOGI(TAG, "Already have IP: " IPSTR, IP2STR(&ip_info.ip));
+      /* Stabilize and return true */
+      vTaskDelay(pdMS_TO_TICKS(2000));
+      return true;
+    }
+  }
 
-  while (waited_sec < max_wait_sec) {
+  /* Wait for the semaphore */
+  if (xSemaphoreTake(s_net_ready_sem, pdMS_TO_TICKS(max_wait_sec * 1000)) == pdTRUE) {
     if (sta_netif && esp_netif_get_ip_info(sta_netif, &ip_info) == ESP_OK) {
-      if (ip_info.ip.addr != 0) {
-        ESP_LOGI(TAG, "  Got IP: " IPSTR " after %d seconds",
-                 IP2STR(&ip_info.ip), waited_sec);
-        break;
-      }
+      ESP_LOGI(TAG, "Network ready! IP: " IPSTR, IP2STR(&ip_info.ip));
     }
-    if (waited_sec % 5 == 0) {
-      ESP_LOGI(TAG, "  Waiting for IP... (%d/%d sec)", waited_sec,
-               max_wait_sec);
-    }
-    vTaskDelay(pdMS_TO_TICKS(1000));
-    waited_sec++;
+    
+    /* Small delay to stabilize */
+    ESP_LOGI(TAG, "Waiting 2 seconds to stabilize...");
+    vTaskDelay(pdMS_TO_TICKS(2000));
+    return true;
   }
 
-  if (ip_info.ip.addr == 0) {
-    ESP_LOGE(TAG, "  IP address timeout after %d seconds", max_wait_sec);
-    return false;
-  }
-
-  /* Small delay to stabilize */
-  ESP_LOGI(TAG, "  Waiting 2 seconds to stabilize...");
-  vTaskDelay(pdMS_TO_TICKS(2000));
-
-  return true;
+  ESP_LOGE(TAG, "Network connection timeout after %d seconds", max_wait_sec);
+  return false;
 }
 
 /**
@@ -354,9 +365,9 @@ static void setup_pir_gpio_interrupt(void) {
   };
   gpio_config(&io_conf);
 
-  /* Install GPIO ISR service and add handler */
-  gpio_install_isr_service(0);
+  /* Add GPIO ISR handler (service is installed globally in main.c) */
   gpio_isr_handler_add(PIR_GPIO_NUM, pir_isr_handler, NULL);
+  s_pir_isr_installed = true;
 
   /* Clear any pending interrupts */
   s_pir_detected = false;
