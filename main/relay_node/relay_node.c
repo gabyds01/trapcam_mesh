@@ -54,20 +54,21 @@ static const char *TAG = "relay_node";
 #define RELAY_STATUS_INTERVAL_MS 30000
 #endif
 
-/* Server Configuration (same as leaf_node) */
-#define USE_HTTPS_UPLOAD                                                       \
-  0 /* Set to 1 for HTTPS (remote), 0 for HTTP (local)                         \
-     */
+/* Server Configuration — values from Kconfig menuconfig */
+#ifdef CONFIG_USE_HTTPS_UPLOAD
+#define USE_HTTPS_UPLOAD 1
+#else
+#define USE_HTTPS_UPLOAD 0
+#endif
 
-#define HTTPS_SERVER_URL "https://proyecto.lab.fabcontigiani.uno/upload/"
-// #define LOCAL_HTTP_SERVER_IP "192.168.1.2"
-// #define LOCAL_HTTP_SERVER_IP "10.42.0.1"
-#define LOCAL_HTTP_SERVER_IP "192.168.1.34"
-#define LOCAL_HTTP_SERVER_PORT "8000"
-#define LOCAL_HTTP_SERVER_URL                                                  \
-  "http://" LOCAL_HTTP_SERVER_IP ":" LOCAL_HTTP_SERVER_PORT "/upload/"
+#if USE_HTTPS_UPLOAD
+#define UPLOAD_SERVER_URL CONFIG_HTTPS_SERVER_URL
+#else
+#define UPLOAD_SERVER_URL                                                       \
+  "http://" CONFIG_HTTP_SERVER_IP ":" CONFIG_HTTP_SERVER_PORT "/upload/"
+#endif
 
-#define HTTP_TIMEOUT_MS 30000
+#define HTTP_TIMEOUT_MS CONFIG_HTTP_TIMEOUT_MS
 
 /* Let's Encrypt ISRG Root X1 certificate (valid until 2035) */
 static const char *letsencrypt_root_ca =
@@ -211,7 +212,7 @@ void relay_node_start(void) {
   xTimerStart(s_status_timer, 0);
 
   /* Create main task */
-  xTaskCreate(relay_main_task, "relay_main", 4096, NULL, 5, NULL);
+  xTaskCreate(relay_main_task, "relay_main", 8192, NULL, 5, NULL);
 
   ESP_LOGI(
       TAG,
@@ -417,10 +418,10 @@ static void process_and_upload_photo(void) {
 static bool upload_photo_to_server(const uint8_t *image_data,
                                    size_t image_size) {
 #if USE_HTTPS_UPLOAD
-  const char *upload_url = HTTPS_SERVER_URL;
+  const char *upload_url = UPLOAD_SERVER_URL;
   ESP_LOGI(TAG, "Uploading %zu bytes via HTTPS to %s", image_size, upload_url);
 #else
-  const char *upload_url = LOCAL_HTTP_SERVER_URL;
+  const char *upload_url = UPLOAD_SERVER_URL;
   ESP_LOGI(TAG, "Uploading %zu bytes via HTTP to %s", image_size, upload_url);
 #endif
 

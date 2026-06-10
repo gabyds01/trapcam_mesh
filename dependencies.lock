@@ -100,6 +100,6 @@ direct_dependencies:
 - espressif/qrcode
 - idf
 - mesh_lite
-manifest_hash: 611c59f6c342bc375aaee6c770b6815a36a376b9a28eb7351d93dc4525504618
+manifest_hash: a96f50102fb01bf0498734eff82e071e6b0b00d1cb89df2b2edb0927550f771b
 target: esp32
 version: 2.0.0

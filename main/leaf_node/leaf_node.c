@@ -33,20 +33,21 @@
 
 static const char *TAG = "leaf_node";
 
-/* Server Configuration */
-#define USE_HTTPS_UPLOAD                                                       \
-  0 /* Set to 1 for HTTPS (remote), 0 for HTTP (local)                         \
-     */
+/* Server Configuration — values from Kconfig menuconfig */
+#ifdef CONFIG_USE_HTTPS_UPLOAD
+#define USE_HTTPS_UPLOAD 1
+#else
+#define USE_HTTPS_UPLOAD 0
+#endif
 
-#define HTTPS_SERVER_URL "https://proyecto.lab.fabcontigiani.uno/upload/"
-#define LOCAL_HTTP_SERVER_IP                                                   \
-  "192.168.1.34" /* Change this to your local server IP */
-#define LOCAL_HTTP_SERVER_PORT                                                 \
-  "8000" /* Change this to your local server port */
-#define LOCAL_HTTP_SERVER_URL                                                  \
-  "http://" LOCAL_HTTP_SERVER_IP ":" LOCAL_HTTP_SERVER_PORT "/upload/"
+#if USE_HTTPS_UPLOAD
+#define UPLOAD_SERVER_URL CONFIG_HTTPS_SERVER_URL
+#else
+#define UPLOAD_SERVER_URL                                                       \
+  "http://" CONFIG_HTTP_SERVER_IP ":" CONFIG_HTTP_SERVER_PORT "/upload/"
+#endif
 
-#define HTTP_TIMEOUT_MS 30000
+#define HTTP_TIMEOUT_MS CONFIG_HTTP_TIMEOUT_MS
 
 /* Let's Encrypt ISRG Root X1 certificate (valid until 2035) */
 static const char *letsencrypt_root_ca =
@@ -228,6 +229,9 @@ void leaf_node_request_sleep(void) {
   ESP_LOGI(TAG, "  ENTERING DEEP SLEEP");
   ESP_LOGI(TAG, "  ULP will monitor PIR on GPIO%d", PIR_GPIO_NUM);
   ESP_LOGI(TAG, "========================================");
+
+  /* Safely unmount SD card before sleep to prevent FAT corruption */
+  sd_storage_deinit();
 
   /* Remove GPIO interrupt before switching to RTC mode */
   gpio_isr_handler_remove(PIR_GPIO_NUM);
@@ -453,10 +457,10 @@ static void process_and_upload_photo(void) {
 static bool upload_photo_to_server(const uint8_t *image_data,
                                    size_t image_size) {
 #if USE_HTTPS_UPLOAD
-  const char *upload_url = HTTPS_SERVER_URL;
+  const char *upload_url = UPLOAD_SERVER_URL;
   ESP_LOGI(TAG, "Uploading %zu bytes via HTTPS to %s", image_size, upload_url);
 #else
-  const char *upload_url = LOCAL_HTTP_SERVER_URL;
+  const char *upload_url = UPLOAD_SERVER_URL;
   ESP_LOGI(TAG, "Uploading %zu bytes via HTTP to %s", image_size, upload_url);
 #endif
 

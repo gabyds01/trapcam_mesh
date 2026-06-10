@@ -95,7 +95,7 @@ void app_wifi_set_softap_info(void) {
   esp_mesh_lite_set_softap_info(softap_ssid, softap_psw);
 }
 
-void app_main() {
+void app_main(void) {
   /**
    * @brief Set the log level for serial port printing.
    */
@@ -147,6 +147,14 @@ void app_main() {
   ESP_LOGI(TAG, "  - Enters deep sleep when idle");
   ESP_LOGI(TAG, "========================================");
   esp_mesh_lite_set_disallowed_level(1);
+  esp_mesh_lite_set_leaf_node(true); /* Disable SoftAP to save RAM and power */
+
+  /* Tune reconnection for leaf's short wake window (~30s) */
+  esp_mesh_lite_set_wifi_reconnect_interval(
+      2,  /* retry_connect_parent_interval: 2s (default 5s) */
+      3,  /* retry_connect_parent_count: 3 attempts (default 2) */
+      5   /* reconnect_interval: scan every 5s (default 10s) */
+  );
 
   /* Initialize leaf node module (sets up ULP) */
   ESP_ERROR_CHECK(leaf_node_init());
