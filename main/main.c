@@ -227,8 +227,6 @@ void app_main(void) {
   ESP_LOGI(TAG, "  - Maintains mesh network 24/7");
   ESP_LOGI(TAG, "  - NEVER enters sleep mode");
   ESP_LOGI(TAG, "========================================");
-  esp_mesh_lite_set_allowed_level(1);
-
   /* Initialize root node module */
   ESP_ERROR_CHECK(root_node_init());
 
@@ -239,7 +237,6 @@ void app_main(void) {
   ESP_LOGI(TAG, "  - Uses Light Sleep + Modem Power Save");
   ESP_LOGI(TAG, "  - PIR via GPIO interrupt");
   ESP_LOGI(TAG, "========================================");
-  esp_mesh_lite_set_disallowed_level(1); /* Cannot be root */
   /* Note: NOT calling esp_mesh_lite_set_leaf_node(true) - allows children */
 
   /* Initialize relay node module */
