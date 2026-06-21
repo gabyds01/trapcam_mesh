@@ -42,7 +42,6 @@ static bool s_camera_ready = false;
 static bool s_pir_isr_installed = false;
 
 /* PIR GPIO interrupt */
-static volatile bool s_pir_detected = false;
 static SemaphoreHandle_t s_pir_semaphore = NULL;
 
 /* Network ready synchronization */
@@ -317,9 +316,8 @@ static void setup_pir_gpio_interrupt(void) {
   gpio_isr_handler_add(PIR_GPIO_NUM, pir_isr_handler, NULL);
   s_pir_isr_installed = true;
 
-  /* Clear any pending interrupts */
-  s_pir_detected = false;
-  xSemaphoreTake(s_pir_semaphore, 0); /* Clear semaphore if set */
+  /* Clear any pending semaphore */
+  xSemaphoreTake(s_pir_semaphore, 0);
 
   ESP_LOGI(TAG, "  PIR GPIO interrupt ready on GPIO%d", PIR_GPIO_NUM);
 }
@@ -352,7 +350,6 @@ static bool wait_for_pir_interrupt(int timeout_ms) {
  */
 static void IRAM_ATTR pir_isr_handler(void *arg) {
   BaseType_t xHigherPriorityTaskWoken = pdFALSE;
-  s_pir_detected = true;
   xSemaphoreGiveFromISR(s_pir_semaphore, &xHigherPriorityTaskWoken);
   if (xHigherPriorityTaskWoken) {
     portYIELD_FROM_ISR();

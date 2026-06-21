@@ -19,7 +19,6 @@
 #include <string.h>
 
 #include "driver/gpio.h"
-#include "http_upload.h"
 #include "esp_log.h"
 #include "esp_mac.h"
 #include "esp_pm.h"
@@ -28,10 +27,14 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "freertos/timers.h"
+#include "http_upload.h"
 
+#include "driver/rtc_io.h"
 #include "esp_mesh_lite.h"
+#include "esp_sleep.h"
 #include "leaf_node/camera_driver.h"
 #include "leaf_node/sd_storage.h"
+#include "ulp_pir.h"
 
 static const char *TAG = "relay_node";
 
@@ -54,16 +57,34 @@ static const char *TAG = "relay_node";
 #define RELAY_STATUS_INTERVAL_MS 30000
 #endif
 
-
+/* RTC memory to persist data across deep sleep */
+static RTC_DATA_ATTR uint32_t s_motion_count = 0;
+static RTC_DATA_ATTR uint32_t s_relay_boot_count = 0;
 
 /* Module state */
 static bool s_initialized = false;
 static bool s_power_save_active = false;
 static bool s_camera_ready = false;
-static uint32_t s_motion_count = 0;
+
+/* Dynamic state machine definitions */
+typedef enum { RELAY_STATE_STANDBY, RELAY_STATE_ACTIVE } relay_state_t;
+
+typedef enum {
+  RELAY_EVENT_PIR_TRIGGERED,
+  RELAY_EVENT_CHILD_CONNECTED,
+  RELAY_EVENT_CHILD_DISCONNECTED,
+  RELAY_EVENT_STABILIZATION_TIMEOUT
+} relay_event_t;
+
+static relay_state_t s_relay_state = RELAY_STATE_STANDBY;
+static QueueHandle_t s_event_queue = NULL;
+static SemaphoreHandle_t s_net_ready_sem = NULL;
+static TimerHandle_t s_stabilization_timer = NULL;
+static esp_event_handler_instance_t s_relay_wifi_handler = NULL;
+static esp_event_handler_instance_t s_relay_ip_handler = NULL;
+static int64_t s_last_pir_time = 0;
 
 /* Synchronization */
-static SemaphoreHandle_t s_pir_semaphore = NULL;
 static TimerHandle_t s_status_timer = NULL;
 
 /* Forward declarations */
@@ -71,9 +92,49 @@ static esp_err_t setup_power_management(void);
 static void setup_pir_gpio_interrupt(void);
 static void pir_isr_handler(void *arg);
 static void status_timer_callback(TimerHandle_t timer);
+static void stabilization_timer_callback(TimerHandle_t timer);
 static void relay_main_task(void *arg);
 static bool init_camera_once(void);
 static void process_and_upload_photo(void);
+static bool wait_for_network_ready(int max_wait_sec);
+static void enter_deep_sleep(void);
+static void relay_wifi_event_handler(void *arg, esp_event_base_t base,
+                                     int32_t id, void *data);
+static void relay_ip_event_handler(void *arg, esp_event_base_t base, int32_t id,
+                                   void *data);
+
+static void relay_wifi_event_handler(void *arg, esp_event_base_t base,
+                                     int32_t id, void *data) {
+  if (s_event_queue == NULL)
+    return;
+
+  relay_event_t event;
+  if (id == WIFI_EVENT_AP_STACONNECTED) {
+    event = RELAY_EVENT_CHILD_CONNECTED;
+    xQueueSend(s_event_queue, &event, 0);
+  } else if (id == WIFI_EVENT_AP_STADISCONNECTED) {
+    event = RELAY_EVENT_CHILD_DISCONNECTED;
+    xQueueSend(s_event_queue, &event, 0);
+  }
+}
+
+static void relay_ip_event_handler(void *arg, esp_event_base_t base, int32_t id,
+                                   void *data) {
+  if (id == IP_EVENT_STA_GOT_IP) {
+    ip_event_got_ip_t *event = (ip_event_got_ip_t *)data;
+    ESP_LOGI(TAG, "Got IP address: " IPSTR, IP2STR(&event->ip_info.ip));
+    if (s_net_ready_sem) {
+      xSemaphoreGive(s_net_ready_sem);
+    }
+  }
+}
+
+static void stabilization_timer_callback(TimerHandle_t timer) {
+  if (s_event_queue) {
+    relay_event_t event = RELAY_EVENT_STABILIZATION_TIMEOUT;
+    xQueueSend(s_event_queue, &event, 0);
+  }
+}
 
 esp_err_t relay_node_init(void) {
   if (s_initialized) {
@@ -81,17 +142,32 @@ esp_err_t relay_node_init(void) {
     return ESP_OK;
   }
 
-  ESP_LOGI(TAG, "==============================");
-  ESP_LOGI(TAG, "  RELAY NODE INITIALIZATION");
-  ESP_LOGI(TAG, "==============================");
-  ESP_LOGI(TAG, "This node uses Light Sleep + Modem PS");
-  ESP_LOGI(TAG, "It can have child nodes connected");
-  ESP_LOGI(TAG, "It captures photos on PIR detection");
+  s_relay_boot_count++;
+  ESP_LOGI(TAG, "========================================");
+  ESP_LOGI(TAG, "  RELAY NODE INITIALIZATION (Boot #%" PRIu32 ")",
+           s_relay_boot_count);
+  ESP_LOGI(TAG, "========================================");
+  ESP_LOGI(TAG, "This node uses dynamic state machine (Leaf <-> Relay)");
+  ESP_LOGI(TAG, "PIR GPIO: %d | Awake time: %d ms", RELAY_PIR_GPIO,
+           RELAY_AWAKE_TIME_MS);
 
-  /* Create PIR semaphore */
-  s_pir_semaphore = xSemaphoreCreateBinary();
-  if (s_pir_semaphore == NULL) {
-    ESP_LOGE(TAG, "Failed to create PIR semaphore");
+  /* Check wake-up reason */
+  esp_sleep_wakeup_cause_t wakeup_reason = esp_sleep_get_wakeup_cause();
+  if (wakeup_reason == ESP_SLEEP_WAKEUP_ULP) {
+    ESP_LOGI(TAG, "Woke up from ULP (PIR motion detected!)");
+  }
+
+  /* Create event queue */
+  s_event_queue = xQueueCreate(10, sizeof(relay_event_t));
+  if (s_event_queue == NULL) {
+    ESP_LOGE(TAG, "Failed to create event queue");
+    return ESP_ERR_NO_MEM;
+  }
+
+  /* Create network ready semaphore */
+  s_net_ready_sem = xSemaphoreCreateBinary();
+  if (s_net_ready_sem == NULL) {
+    ESP_LOGE(TAG, "Failed to create net ready semaphore");
     return ESP_ERR_NO_MEM;
   }
 
@@ -121,6 +197,33 @@ esp_err_t relay_node_init(void) {
     return ESP_ERR_NO_MEM;
   }
 
+  /* Create stabilization timer */
+  s_stabilization_timer =
+      xTimerCreate("relay_stabilization", pdMS_TO_TICKS(RELAY_AWAKE_TIME_MS),
+                   pdFALSE, /* One-shot */
+                   NULL, stabilization_timer_callback);
+
+  if (s_stabilization_timer == NULL) {
+    ESP_LOGE(TAG, "Failed to create stabilization timer");
+    return ESP_ERR_NO_MEM;
+  }
+
+  /* Register event handlers */
+  ret = esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID,
+                                            &relay_wifi_event_handler, NULL,
+                                            &s_relay_wifi_handler);
+  if (ret != ESP_OK) {
+    ESP_LOGE(TAG, "Failed to register WiFi handler: %s", esp_err_to_name(ret));
+    return ret;
+  }
+  ret = esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_GOT_IP,
+                                            &relay_ip_event_handler, NULL,
+                                            &s_relay_ip_handler);
+  if (ret != ESP_OK) {
+    ESP_LOGE(TAG, "Failed to register IP handler: %s", esp_err_to_name(ret));
+    return ret;
+  }
+
   /* Initialize SD storage (optional - continues without if unavailable) */
   ret = sd_storage_init();
   if (ret != ESP_OK) {
@@ -128,10 +231,15 @@ esp_err_t relay_node_init(void) {
              "SD card not available - photos will only be uploaded via HTTP");
   }
 
+  /* Initialize ULP PIR subsystem (for deep sleep monitoring) */
+  ret = ulp_pir_init();
+  if (ret != ESP_OK) {
+    ESP_LOGE(TAG, "Failed to initialize ULP PIR: %s", esp_err_to_name(ret));
+    return ret;
+  }
+
   s_initialized = true;
   ESP_LOGI(TAG, "Relay node initialized successfully");
-  ESP_LOGI(TAG, "PIR GPIO: %d | Awake time: %d ms", RELAY_PIR_GPIO,
-           RELAY_AWAKE_TIME_MS);
 
   return ESP_OK;
 }
@@ -213,11 +321,6 @@ static esp_err_t setup_power_management(void) {
 
   ESP_LOGI(TAG, "Configuring Power Management...");
 
-  /*
-   * Enable WiFi Modem Power Save
-   * WIFI_PS_MIN_MODEM is less aggressive but more stable
-   * WIFI_PS_MAX_MODEM saves more power but can cause SA Query timeouts
-   */
   ret = esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
   if (ret != ESP_OK) {
     ESP_LOGE(TAG, "Failed to set WiFi power save: %s", esp_err_to_name(ret));
@@ -226,23 +329,19 @@ static esp_err_t setup_power_management(void) {
   ESP_LOGI(TAG, "WiFi Power Save: MIN_MODEM enabled");
 
 #ifdef CONFIG_PM_ENABLE
-  /*
-   * Configure automatic Light Sleep
-   * CPU will sleep between FreeRTOS tasks when idle
-   */
   esp_pm_config_t pm_config = {
-      .max_freq_mhz = 240, .min_freq_mhz = 80, .light_sleep_enable = true};
+      .max_freq_mhz = 240, .min_freq_mhz = 80, .light_sleep_enable = false};
 
   ret = esp_pm_configure(&pm_config);
   if (ret != ESP_OK) {
     ESP_LOGE(TAG, "Failed to configure PM: %s", esp_err_to_name(ret));
     return ret;
   }
-  ESP_LOGI(TAG, "Light Sleep: enabled (80-240 MHz)");
-  s_power_save_active = true;
+  ESP_LOGI(TAG, "Dynamic Frequency Scaling: enabled (80-240 MHz). Light Sleep: "
+                "disabled for UART stability");
+  s_power_save_active = false;
 #else
-  ESP_LOGW(TAG, "CONFIG_PM_ENABLE not set - Light Sleep disabled");
-  ESP_LOGW(TAG, "Add CONFIG_PM_ENABLE=y to sdkconfig for full power savings");
+  ESP_LOGW(TAG, "CONFIG_PM_ENABLE not set - Power Management disabled");
   s_power_save_active = false;
 #endif
 
@@ -254,6 +353,9 @@ static esp_err_t setup_power_management(void) {
  */
 static void setup_pir_gpio_interrupt(void) {
   ESP_LOGI(TAG, "Configuring PIR GPIO interrupt on GPIO%d...", RELAY_PIR_GPIO);
+
+  // Release GPIO from RTC mode (just in case ULP was using it previously)
+  rtc_gpio_deinit(RELAY_PIR_GPIO);
 
   gpio_config_t io_conf = {
       .pin_bit_mask = (1ULL << RELAY_PIR_GPIO),
@@ -274,41 +376,111 @@ static void setup_pir_gpio_interrupt(void) {
  * PIR GPIO ISR Handler
  */
 static void IRAM_ATTR pir_isr_handler(void *arg) {
-  BaseType_t xHigherPriorityTaskWoken = pdFALSE;
-  xSemaphoreGiveFromISR(s_pir_semaphore, &xHigherPriorityTaskWoken);
-  portYIELD_FROM_ISR(xHigherPriorityTaskWoken);
+  if (s_event_queue) {
+    relay_event_t event = RELAY_EVENT_PIR_TRIGGERED;
+    BaseType_t xHigherPriorityTaskWoken = pdFALSE;
+    xQueueSendFromISR(s_event_queue, &event, &xHigherPriorityTaskWoken);
+    if (xHigherPriorityTaskWoken) {
+      portYIELD_FROM_ISR();
+    }
+  }
 }
 
 /**
  * Main relay task - monitors PIR and handles events
  */
 static void relay_main_task(void *arg) {
-  ESP_LOGI(TAG, "Relay main task started");
+  ESP_LOGI(TAG, "Relay main task started. Boot #%" PRIu32, s_relay_boot_count);
 
-  while (1) {
-    /*
-     * Wait for PIR interrupt
-     * During this wait, CPU will automatically enter Light Sleep
-     * if CONFIG_PM_ENABLE is set
-     */
-    if (xSemaphoreTake(s_pir_semaphore, pdMS_TO_TICKS(RELAY_AWAKE_TIME_MS)) ==
-        pdTRUE) {
-      /* PIR detected! */
-      s_motion_count++;
-      ESP_LOGI(TAG, "========================================");
-      ESP_LOGI(TAG, "  PIR MOTION DETECTED! (#%" PRIu32 ")", s_motion_count);
-      ESP_LOGI(TAG, "========================================");
+  /* Check if woken by ULP PIR */
+  if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_ULP) {
+    ESP_LOGI(TAG, "Woken by ULP PIR! Processing motion event first.");
+    s_motion_count++;
 
-      /* Capture and upload photo */
+    // Wait for network ready before uploading photo
+    if (wait_for_network_ready(30)) {
       process_and_upload_photo();
-
-      /* Small debounce delay */
-      vTaskDelay(pdMS_TO_TICKS(2000));
-
-      /* Clear any pending semaphore (debounce) */
-      xSemaphoreTake(s_pir_semaphore, 0);
+    } else {
+      ESP_LOGE(TAG, "Could not upload photo: network timeout after wakeup.");
     }
-    /* Timeout - just continue monitoring */
+  }
+
+  /* Start stabilization timer initially */
+  ESP_LOGI(TAG, "Starting stabilization timer (%d ms)...", RELAY_AWAKE_TIME_MS);
+  xTimerStart(s_stabilization_timer, 0);
+  s_relay_state = RELAY_STATE_STANDBY;
+
+  relay_event_t event;
+  while (1) {
+    if (xQueueReceive(s_event_queue, &event, portMAX_DELAY) == pdTRUE) {
+      switch (event) {
+      case RELAY_EVENT_PIR_TRIGGERED: {
+        int64_t now = esp_timer_get_time();
+        if (now - s_last_pir_time > 5000000) { // 5s cooldown
+          s_last_pir_time = now;
+          s_motion_count++;
+          ESP_LOGI(TAG, "========================================");
+          ESP_LOGI(TAG, "  PIR MOTION DETECTED! (#%" PRIu32 ")",
+                   s_motion_count);
+          ESP_LOGI(TAG, "========================================");
+          process_and_upload_photo();
+        } else {
+          ESP_LOGD(TAG, "PIR trigger ignored (cooldown)");
+        }
+        break;
+      }
+
+      case RELAY_EVENT_CHILD_CONNECTED: {
+        uint32_t child_count = relay_node_get_child_count();
+        ESP_LOGI(TAG, "Event: Child connected. Total children: %" PRIu32,
+                 child_count);
+        if (s_relay_state == RELAY_STATE_STANDBY) {
+          ESP_LOGI(
+              TAG,
+              "Transition: STANDBY -> ACTIVE. Stopping stabilization timer.");
+          xTimerStop(s_stabilization_timer, 0);
+          s_relay_state = RELAY_STATE_ACTIVE;
+        }
+        break;
+      }
+
+      case RELAY_EVENT_CHILD_DISCONNECTED: {
+        uint32_t child_count = relay_node_get_child_count();
+        ESP_LOGI(TAG, "Event: Child disconnected. Remaining children: %" PRIu32,
+                 child_count);
+        if (s_relay_state == RELAY_STATE_ACTIVE && child_count == 0) {
+          ESP_LOGI(
+              TAG,
+              "Transition: ACTIVE -> STANDBY. Starting stabilization timer.");
+          xTimerStart(s_stabilization_timer, 0);
+          s_relay_state = RELAY_STATE_STANDBY;
+        }
+        break;
+      }
+
+      case RELAY_EVENT_STABILIZATION_TIMEOUT:
+        ESP_LOGI(TAG, "Event: Stabilization timeout!");
+        if (s_relay_state == RELAY_STATE_STANDBY) {
+          uint32_t child_count = relay_node_get_child_count();
+          if (child_count == 0) {
+            if (esp_mesh_lite_get_level() == 1) {
+              ESP_LOGI(TAG, "Node is acting as ROOT (level 1). Staying awake "
+                            "to coordinate network.");
+              xTimerStart(s_stabilization_timer,
+                          0); /* Check again after stabilization period */
+            } else {
+              ESP_LOGI(TAG, "No children connected. Entering Deep Sleep...");
+              enter_deep_sleep();
+            }
+          } else {
+            ESP_LOGW(TAG, "Timeout fired but children connected. Correcting "
+                          "state to ACTIVE.");
+            s_relay_state = RELAY_STATE_ACTIVE;
+          }
+        }
+        break;
+      }
+    }
   }
 }
 
@@ -362,6 +534,82 @@ static void process_and_upload_photo(void) {
 }
 
 /**
+ * Wait for network ready (IP assigned) via semaphore
+ */
+static bool wait_for_network_ready(int max_wait_sec) {
+  ESP_LOGI(TAG, "Waiting for network (IP address) via event/semaphore...");
+
+  /* First check if we already have an IP address assigned */
+  esp_netif_ip_info_t ip_info = {0};
+  esp_netif_t *sta_netif = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+  if (sta_netif && esp_netif_get_ip_info(sta_netif, &ip_info) == ESP_OK) {
+    if (ip_info.ip.addr != 0) {
+      ESP_LOGI(TAG, "Already have IP: " IPSTR, IP2STR(&ip_info.ip));
+      vTaskDelay(pdMS_TO_TICKS(2000));
+      return true;
+    }
+  }
+
+  /* Wait for the semaphore */
+  if (xSemaphoreTake(s_net_ready_sem, pdMS_TO_TICKS(max_wait_sec * 1000)) ==
+      pdTRUE) {
+    if (sta_netif && esp_netif_get_ip_info(sta_netif, &ip_info) == ESP_OK) {
+      ESP_LOGI(TAG, "Network ready! IP: " IPSTR, IP2STR(&ip_info.ip));
+    }
+
+    ESP_LOGI(TAG, "Waiting 2 seconds to stabilize...");
+    vTaskDelay(pdMS_TO_TICKS(2000));
+    return true;
+  }
+
+  ESP_LOGE(TAG, "Network connection timeout after %d seconds", max_wait_sec);
+  return false;
+}
+
+/**
+ * Clean up resources and enter Deep Sleep with ULP monitoring
+ */
+static void enter_deep_sleep(void) {
+  ESP_LOGI(TAG, "========================================");
+  ESP_LOGI(TAG, "  ENTERING DEEP SLEEP (Relay Dynamic)");
+  ESP_LOGI(TAG, "  ULP will monitor PIR on GPIO%d", RELAY_PIR_GPIO);
+  ESP_LOGI(TAG, "========================================");
+
+  /* Stop timers */
+  if (s_status_timer) {
+    xTimerStop(s_status_timer, 0);
+  }
+  if (s_stabilization_timer) {
+    xTimerStop(s_stabilization_timer, 0);
+  }
+
+  /* Unregister handlers */
+  if (s_relay_wifi_handler) {
+    esp_event_handler_instance_unregister(WIFI_EVENT, ESP_EVENT_ANY_ID,
+                                          s_relay_wifi_handler);
+    s_relay_wifi_handler = NULL;
+  }
+  if (s_relay_ip_handler) {
+    esp_event_handler_instance_unregister(IP_EVENT, IP_EVENT_STA_GOT_IP,
+                                          s_relay_ip_handler);
+    s_relay_ip_handler = NULL;
+  }
+
+  /* Deinitialize SD storage safely */
+  sd_storage_deinit();
+
+  /* Uninstall GPIO interrupt */
+  gpio_isr_handler_remove(RELAY_PIR_GPIO);
+  gpio_reset_pin(RELAY_PIR_GPIO);
+
+  /* Delay to flush logs */
+  vTaskDelay(pdMS_TO_TICKS(100));
+
+  /* Enter deep sleep with ULP monitoring */
+  ulp_pir_enter_deep_sleep();
+}
+
+/**
  * Periodic status timer callback
  */
 static void status_timer_callback(TimerHandle_t timer) {
@@ -377,7 +625,10 @@ static void status_timer_callback(TimerHandle_t timer) {
   esp_wifi_get_channel(&primary, &second);
 
   ESP_LOGI(TAG, "=== RELAY NODE STATUS ===");
-  ESP_LOGI(TAG, "Channel: %d | Level: %d", primary, esp_mesh_lite_get_level());
+  ESP_LOGI(TAG, "Channel: %d | Level: %d | Boot: %" PRIu32, primary,
+           esp_mesh_lite_get_level(), s_relay_boot_count);
+  ESP_LOGI(TAG, "State: %s",
+           (s_relay_state == RELAY_STATE_STANDBY ? "STANDBY" : "ACTIVE"));
   ESP_LOGI(TAG, "Self MAC: " MACSTR, MAC2STR(sta_mac));
 
   if (ap_info.rssi != 0) {

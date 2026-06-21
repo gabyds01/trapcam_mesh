@@ -102,6 +102,14 @@ void ulp_pir_enter_deep_sleep(void)
     }
 
     ESP_LOGI(TAG, "Preparing to enter deep sleep with ULP PIR monitoring...");
+    
+    /* Ensure GPIO is configured in RTC mode for ULP before sleep */
+    rtc_gpio_init(PIR_GPIO_NUM);
+    rtc_gpio_set_direction(PIR_GPIO_NUM, RTC_GPIO_MODE_INPUT_ONLY);
+    rtc_gpio_pulldown_en(PIR_GPIO_NUM);
+    rtc_gpio_pullup_dis(PIR_GPIO_NUM);
+    rtc_gpio_hold_en(PIR_GPIO_NUM);
+
     ESP_LOGI(TAG, "Wake-up count so far: %"PRIu32, ulp_pir_get_wakeup_count());
 
     /* Disconnect and stop WiFi to save power */

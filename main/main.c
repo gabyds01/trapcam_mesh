@@ -267,7 +267,10 @@ void app_main(void) {
 
   esp_mesh_lite_start();
 
-  ESP_LOGI(TAG, "Mesh network started successfully");
+  /* Set maximum TX power (84 represents 20 dBm, the maximum supported by ESP32) */
+  esp_wifi_set_max_tx_power(84);
+
+  ESP_LOGI(TAG, "Mesh network started successfully (TX power set to max)");
 
   /* Start node-specific operation */
 #if defined(CONFIG_MESH_ROOT)
